@@ -27,6 +27,9 @@ from unitree_gz_bringup import gz_ecm
 TICK_SECONDS = 0.2
 # Wall time to let a queued single step actually execute before issuing the next write.
 STEP_SETTLE_SECONDS = 0.3
+# Wall time after pd_node acknowledges the reset-begin notification, for the zero-effort command
+# it publishes in response to reach the effort controller before the first reset step.
+ZERO_EFFORT_SETTLE_SECONDS = 0.1
 
 
 class GzResetNode(Node):
@@ -42,6 +45,8 @@ class GzResetNode(Node):
             'default_joint_pos', Parameter.Type.DOUBLE_ARRAY).value
         self._spawn_height = self.declare_parameter('spawn_height', 1.0).value
         reset_topic = self.declare_parameter('reset_topic', '/policy_reset').value
+        reset_begin_topic = self.declare_parameter(
+            'reset_begin_topic', '/policy_reset_begin').value
         # How long to let the robot fall before resetting - long enough that it is lying still
         # rather than mid-air.
         self._settle_seconds = self.declare_parameter('settle_seconds', 3.0).value
@@ -60,6 +65,8 @@ class GzResetNode(Node):
         self._reset_pub = self.create_publisher(
             Empty, reset_topic,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        # Volatile: see pd_node's reset_begin_topic.
+        self._reset_begin_pub = self.create_publisher(Empty, reset_begin_topic, QoSProfile(depth=1))
         self.create_subscription(JointState, '/joint_states', self._on_joint_state, 10)
         self.create_service(Trigger, '~/reset', self._on_reset_request)
 
@@ -119,6 +126,15 @@ class GzResetNode(Node):
             # issued.
             gz_ecm.world_control(self._gz, self._world, pause=True)
 
+            # Before the first write, and confirmed delivered: pd_node commands zero torque from
+            # here until the notification below, so no step of the reset applies torque computed
+            # against the pre-reset target.
+            self._reset_begin_pub.publish(Empty())
+            if not self._reset_begin_pub.wait_for_all_acked(Duration(seconds=1.0)):
+                self.get_logger().warning(
+                    'reset-begin notification not acknowledged within 1 s; continuing anyway')
+            time.sleep(ZERO_EFFORT_SETTLE_SECONDS)
+
             gz_ecm.write_base_pose(self._gz, self._world, self._model, self._spawn_height)
             gz_ecm.write_base_velocity_zero(self._gz, self._world, model_entity_id)
             self._step_once()
@@ -128,8 +144,9 @@ class GzResetNode(Node):
                 model_entity_id)
             self._step_once()
 
-            # Before un-pausing, and confirmed delivered: pd_node must drop its pre-reset target
-            # before its first post-reset tick. policy_node re-seeds on the data after this.
+            # Before un-pausing, and confirmed delivered: pd_node must release its zero-torque
+            # hold and switch to the reset pose before its first post-reset tick. policy_node
+            # re-seeds on the data after this.
             self._reset_pub.publish(Empty())
             if not self._reset_pub.wait_for_all_acked(Duration(seconds=1.0)):
                 self.get_logger().warning(

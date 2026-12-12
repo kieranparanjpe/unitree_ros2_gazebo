@@ -64,16 +64,32 @@ namespace unitree_isaac_policy
             target_pos_ = msg->data;
           });
 
+        // A reset's physics steps would otherwise apply torque computed against the pre-reset
+        // target and the state the teleport is about to overwrite. Measured after a push-test
+        // fall: the hips at 8.5 rad/s and the ankles at 12 rad/s straight after the reset had
+        // zeroed every joint velocity, enough to knock the pelvis before the policy took over.
+        // So command zero torque from the reset's start until its end (reset_topic below).
+        // Volatile, unlike reset_topic: a begin replayed to a late joiner would hold zero torque
+        // with no end to release it.
+        reset_begin_sub_ = create_subscription<std_msgs::msg::Empty>(
+          declare_parameter<std::string>("reset_begin_topic", "/policy_reset_begin"),
+          rclcpp::QoS(1),
+          [this](const std_msgs::msg::Empty::ConstSharedPtr &) {
+            holding_zero_ = true;
+            on_tick();
+          });
+
         // A reset teleports the robot to default_joint_pos, but the last target still belongs to
         // the pre-reset state - after a fall, hip/waist yaw 0.6-1.4 rad away, i.e. 100-270 N*m.
         // Hold the reset pose until the policy's first post-reset target. The reset arrives while
-        // the world is paused, and the effort controller keeps applying the last command it got,
-        // which was computed on the teleport step with the old target - so publish a fresh one
-        // now rather than on the next tick, which only comes after the first post-reset step.
+        // the world is paused, and the effort controller keeps applying the last command it got
+        // (zero, from the hold above) - so publish the reset pose's torque now rather than on the
+        // next tick, which only comes after the first post-reset step.
         reset_sub_ = create_subscription<std_msgs::msg::Empty>(
           declare_parameter<std::string>("reset_topic", "/policy_reset"),
           rclcpp::QoS(1).transient_local(),
           [this](const std_msgs::msg::Empty::ConstSharedPtr &) {
+            holding_zero_ = false;
             target_pos_ = default_pos_;
             on_tick();
           });
@@ -116,6 +132,13 @@ namespace unitree_isaac_policy
 
       void on_tick()
       {
+        if (holding_zero_) {
+          std_msgs::msg::Float64MultiArray zero_effort;
+          zero_effort.data.assign(joint_count_, 0.0);
+          effort_pub_->publish(zero_effort);
+          return;
+        }
+
         if (target_pos_.empty()) {
           return;
         }
@@ -160,10 +183,12 @@ namespace unitree_isaac_policy
       std::vector<double> torque_;
       std::vector<double> target_pos_;
       std::vector<double> default_pos_;
+      bool holding_zero_ = false;
 
       // ROS interfaces
       rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
       rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr target_sub_;
+      rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr reset_begin_sub_;
       rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr reset_sub_;
       rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr effort_pub_;
       rclcpp::TimerBase::SharedPtr timer_;
